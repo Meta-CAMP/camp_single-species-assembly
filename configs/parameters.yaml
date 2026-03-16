@@ -1,0 +1,31 @@
+#'''Parameters config.'''#
+
+ext:                    ''
+conda_prefix:           ''
+'
+
+# --- general --- #
+
+# 'autocycler'  : long-read-only assembly via Autocycler
+# 'unicycler'   : hybrid short+long read assembly via Unicycler
+# 'both'        : run both pipelines on every sample
+mode:                   'both'
+
+min_read_len_kbp:       1           # Min Nanopore read length in kbp (e.g. 1 = 1000 bp)
+min_final_ctg_size:     100000      # Min contig size kept in the final filtered assembly (bp)
+
+
+# --- autocycler --- #
+
+# Path to the directory containing the Autocycler assembler wrapper scripts
+# (flye.sh, miniasm.sh, raven.sh, canu.sh).  Autocycler provides these at
+# https://github.com/rrwick/Autocycler/tree/main/scripts
+autocycler_scripts_dir: ''
+
+# Comma-separated list of assemblers to use for subsampled assemblies.
+# Supported values: flye, miniasm, raven, canu
+assemblers:             'flye,miniasm,raven,canu'
+
+max_base_cov:           250         # Upper coverage threshold for contig filtering
+min_ctg_cov:            50          # Lower coverage threshold for contig filtering
+min_ctg_size:           100000      # Min contig size for the large-contig filter (bp)

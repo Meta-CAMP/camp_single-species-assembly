@@ -1,0 +1,49 @@
+#'''Computational resource config.'''#
+
+
+# --- read filtering --- #
+
+filter_reads_threads:       4
+filter_reads_mem_mb:        8000
+
+
+# --- subsample parameter calculation --- #
+
+subsample_params_threads:   1
+subsample_params_mem_mb:    8000
+
+
+# --- subsampling (autocycler subsample) --- #
+
+subsample_threads:          8
+subsample_mem_mb:           32000
+
+
+# --- per-subsample assembly (flye / miniasm / raven / canu) --- #
+
+assemble_threads:           32
+assemble_mem_mb:            200000
+
+
+# --- contig coverage extraction (canu: minimap2 + samtools) --- #
+
+canu_coverage_threads:      16
+canu_coverage_mem_mb:       64000
+
+
+# --- autocycler compress / cluster / trim / resolve / combine --- #
+
+autocycler_threads:         32
+autocycler_mem_mb:          64000
+
+
+# --- unicycler hybrid assembly --- #
+
+unicycler_threads:          32
+unicycler_mem_mb:           200000
+
+
+# --- quast assembly comparison --- #
+
+quast_threads:              8
+quast_mem_mb:               16000

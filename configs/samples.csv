@@ -1,0 +1,2 @@
+sample_name,long_reads,illumina_fwd,illumina_rev,ref_fasta,long_read_asm
+example_species,/path/to/long_reads.fastq.gz,/path/to/illumina_1.fastq.gz,/path/to/illumina_2.fastq.gz,/path/to/ref.fna,

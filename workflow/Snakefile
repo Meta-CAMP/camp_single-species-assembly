@@ -1,0 +1,981 @@
+'''Workflow for the CAMP Single-Species Assembly module.'''
+
+
+import os
+from os.path import abspath, join
+import pandas as pd
+import yaml
+from utils import Workflow_Dirs, ingest_samples
+
+
+# Load and/or make the working directory structure
+dirs = Workflow_Dirs(config['work_dir'], 'single-species-assembly')
+
+# Load sample names and symlink input files into tmp/
+SAMPLES = ingest_samples(config['samples'], dirs.TMP, config.get('mode', 'both'))
+
+# DataFrame kept for per-sample lambda lookups (ref_fasta, long_read_asm)
+SAMPLES_DF = pd.read_csv(config['samples'], header=0, index_col=0)
+
+# Specify the location of any external resources and scripts
+dirs_ext = config['ext']
+dirs_scr = join(dirs_ext, 'scripts')
+
+# List of assemblers to use in the Autocycler path
+ASSEMBLERS = [a.strip() for a in config['assemblers'].split(',')]
+
+
+def _has_long_read_asm(sample):
+    """Return True if the sample has a valid long_read_asm path in samples.csv."""
+    return (
+        'long_read_asm' in SAMPLES_DF.columns
+        and pd.notna(SAMPLES_DF.loc[sample, 'long_read_asm'])
+        and str(SAMPLES_DF.loc[sample, 'long_read_asm']).strip() != ''
+    )
+
+
+# ---------------------------------------------------------------------------
+# Workflow output
+# ---------------------------------------------------------------------------
+
+rule all:
+    input:
+        join(dirs.OUT, 'final_reports', 'samples.csv')
+
+
+def workflow_mode(wildcards):
+    """Return the per-sample final-assembly paths required by the chosen mode."""
+    out = []
+    if config['mode'] in ('autocycler', 'both'):
+        out += expand(
+            join(dirs.OUT, '3_autocycler', '{sample}', 'assembly.fasta'),
+            sample=SAMPLES,
+        )
+        out += expand(
+            join(dirs.OUT, '2_assemblies', '{sample}', 'best_assembly.fasta'),
+            sample=SAMPLES,
+        )
+    if config['mode'] in ('unicycler', 'both'):
+        out += expand(
+            join(dirs.OUT, '2_unicycler', '{sample}', 'assembly.fasta'),
+            sample=SAMPLES,
+        )
+    out += expand(
+        join(dirs.OUT, 'final_reports', 'quast', '{sample}', 'report.html'),
+        sample=SAMPLES,
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Shared: filter Nanopore reads by minimum length
+# ---------------------------------------------------------------------------
+
+rule filter_long_reads:
+    '''Step 1A: Keep only long reads ≥ min_read_len_kbp × 1000 bp.'''
+    input:
+        join(dirs.TMP, '{sample}_long.fastq.gz'),
+    output:
+        join(dirs.TMP, '{sample}_long_filt.fastq.gz'),
+    log:
+        join(dirs.LOG, 'assemblies', '{sample}.filter_long.out'),
+    threads:
+        config['filter_reads_threads'],
+    resources:
+        mem_mb = config['filter_reads_mem_mb'],
+    params:
+        min_len = lambda wc: int(config['min_read_len_kbp']) * 1000,
+    shell:
+        """
+        zcat {input} | \
+        awk -v min_len={params.min_len} \
+            'NR%4==1 {{header=$0}} \
+             NR%4==2 {{seq=$0}} \
+             NR%4==3 {{plus=$0}} \
+             NR%4==0 {{qual=$0; if (length(seq) >= min_len) \
+                         print header"\\n"seq"\\n"plus"\\n"qual}}' \
+        | gzip > {output} 2> {log}
+        """
+
+
+# ===========================================================================
+# AUTOCYCLER PATH
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# Step 2A: Compute subsampling parameters from genome size + read coverage
+# ---------------------------------------------------------------------------
+
+rule compute_subsample_params:
+    '''Steps 1B–2A: Count filtered bases, estimate coverage, compute subsampling params.'''
+    input:
+        long_reads = join(dirs.TMP, '{sample}_long_filt.fastq.gz'),
+        ref_fa     = lambda wc: (
+            str(SAMPLES_DF.loc[wc.sample, 'ref_fasta'])
+            if 'ref_fasta' in SAMPLES_DF.columns
+               and pd.notna(SAMPLES_DF.loc[wc.sample, 'ref_fasta'])
+               and str(SAMPLES_DF.loc[wc.sample, 'ref_fasta']).strip() != ''
+            else ''
+        ),
+    output:
+        params_yaml = join(dirs.TMP, '{sample}_subsample_params.yaml'),
+    log:
+        join(dirs.LOG, 'autocycler', '{sample}.subsample_params.out'),
+    threads:
+        config['subsample_params_threads'],
+    resources:
+        mem_mb = config['subsample_params_mem_mb'],
+    run:
+        from utils import compute_genome_size, count_fastq_bases, compute_subsample_params
+        ref_fa_path = str(input.ref_fa).strip()
+        if not ref_fa_path:
+            raise ValueError(
+                f"Sample '{wildcards.sample}': ref_fasta is required for autocycler "
+                f"mode but is missing or empty in samples.csv."
+            )
+        with open(log[0], 'w') as lf:
+            genome_size  = compute_genome_size(ref_fa_path)
+            num_bases    = count_fastq_bases(str(input.long_reads))
+            ref_cov      = num_bases / genome_size
+            target_depth, num_subsamples, min_base_cov = compute_subsample_params(ref_cov)
+            lf.write('Reference genome size : %d bp\n'   % genome_size)
+            lf.write('Filtered read bases   : %d bp\n'   % num_bases)
+            lf.write('Reference coverage    : %.2fX\n'   % ref_cov)
+            lf.write('Target subset depth   : %.2fX\n'   % target_depth)
+            lf.write('Number of subsamples  : %d\n'      % num_subsamples)
+            lf.write('Min subsample depth   : %dX\n'     % min_base_cov)
+            params_dict = {
+                'genome_size':    int(genome_size),
+                'num_subsamples': int(num_subsamples),
+                'min_base_cov':   int(min_base_cov),
+            }
+            with open(str(output.params_yaml), 'w') as pf:
+                yaml.dump(params_dict, pf)
+
+
+# ---------------------------------------------------------------------------
+# Step 2B: Subsample filtered long reads into N datasets
+# ---------------------------------------------------------------------------
+
+checkpoint subsample_reads:
+    '''Step 2B: Produce N subsampled FASTQ files via autocycler subsample.'''
+    input:
+        long_reads  = join(dirs.TMP, '{sample}_long_filt.fastq.gz'),
+        params_yaml = join(dirs.TMP, '{sample}_subsample_params.yaml'),
+    output:
+        subdir = directory(join(dirs.OUT, '1_subsamples', '{sample}')),
+    log:
+        join(dirs.LOG, 'autocycler', '{sample}.subsample.out'),
+    threads:
+        config['subsample_threads'],
+    resources:
+        mem_mb = config['subsample_mem_mb'],
+    conda:
+        'autocycler',
+    shell:
+        """
+        mkdir -p {output.subdir}
+        NUM_SUBSAMPLES=$(python3 -c \
+            "import yaml; p=yaml.safe_load(open('{input.params_yaml}')); print(p['num_subsamples'])")
+        GENOME_SIZE=$(python3 -c \
+            "import yaml; p=yaml.safe_load(open('{input.params_yaml}')); print(p['genome_size'])")
+        MIN_BASE_COV=$(python3 -c \
+            "import yaml; p=yaml.safe_load(open('{input.params_yaml}')); print(p['min_base_cov'])")
+
+        if [ "$NUM_SUBSAMPLES" -eq 1 ]; then
+            echo "Only one subsample needed – copying filtered reads." > {log}
+            zcat {input.long_reads} > {output.subdir}/sample_01.fastq
+        else
+            autocycler subsample \
+                --reads   {input.long_reads} \
+                --out_dir {output.subdir} \
+                --genome_size  "$GENOME_SIZE" \
+                --count        "$NUM_SUBSAMPLES" \
+                --min_read_depth "$MIN_BASE_COV" > {log} 2>&1
+        fi
+        """
+
+
+# Helper: return the list of subsample indices after the checkpoint completes.
+def get_subsample_idxs(wildcards):
+    subdir = checkpoints.subsample_reads.get(sample=wildcards.sample).output.subdir
+    idxs   = glob_wildcards(join(subdir, 'sample_{idx}.fastq')).idx
+    return idxs
+
+
+# Aggregate: all filtered assembly FASTAs for one sample (drives autocycler_compress).
+def get_filtered_assembly_fastas(wildcards):
+    idxs = get_subsample_idxs(wildcards)
+    return expand(
+        join(dirs.OUT, '2_assemblies', '{sample}', 'filtered', '{assembler}_{idx}.fasta'),
+        sample=wildcards.sample, assembler=ASSEMBLERS, idx=idxs,
+    )
+
+
+# Aggregate: all large-contig CSVs for one sample (drives summarize_coverage).
+def get_large_ctg_csvs(wildcards):
+    idxs = get_subsample_idxs(wildcards)
+    return expand(
+        join(dirs.OUT, '2_assemblies', '{sample}', 'assessment', '{assembler}_{idx}.large_ctgs.csv'),
+        sample=wildcards.sample, assembler=ASSEMBLERS, idx=idxs,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Step 3: Assemble each subsampled dataset
+# ---------------------------------------------------------------------------
+
+rule assemble_gfa:
+    '''Step 3 (flye / miniasm / raven): Run assembler, produce FASTA + GFA.'''
+    wildcard_constraints:
+        assembler = 'flye|miniasm|raven',
+    input:
+        reads = join(dirs.OUT, '1_subsamples', '{sample}', 'sample_{idx}.fastq'),
+    output:
+        fasta = join(dirs.OUT, '2_assemblies', '{sample}', '{assembler}_{idx}.fasta'),
+        gfa   = join(dirs.OUT, '2_assemblies', '{sample}', '{assembler}_{idx}.gfa'),
+    log:
+        join(dirs.LOG, 'assemblies', '{sample}.{assembler}_{idx}.out'),
+    threads:
+        config['assemble_threads'],
+    resources:
+        mem_mb = config['assemble_mem_mb'],
+    conda:
+        'lr_assemblers',
+    params:
+        assembler_script = lambda wc: join(
+            config['autocycler_scripts_dir'], wc.assembler + '.sh'
+        ),
+        prefix  = join(dirs.OUT, '2_assemblies', '{sample}', '{assembler}_{idx}'),
+        asm_dir = join(dirs.OUT, '2_assemblies', '{sample}'),
+    shell:
+        """
+        mkdir -p {params.asm_dir}
+        {params.assembler_script} {input.reads} {params.prefix} {threads} > {log} 2>&1
+        """
+
+
+rule assemble_canu:
+    '''Step 3 (canu): Run Canu assembler, produce FASTA only (no GFA output).'''
+    input:
+        reads       = join(dirs.OUT, '1_subsamples', '{sample}', 'sample_{idx}.fastq'),
+        params_yaml = join(dirs.TMP, '{sample}_subsample_params.yaml'),
+    output:
+        fasta = join(dirs.OUT, '2_assemblies', '{sample}', 'canu_{idx}.fasta'),
+    log:
+        join(dirs.LOG, 'assemblies', '{sample}.canu_{idx}.out'),
+    threads:
+        config['assemble_threads'],
+    resources:
+        mem_mb = config['assemble_mem_mb'],
+    conda:
+        'lr_assemblers',
+    params:
+        assembler_script = join(config['autocycler_scripts_dir'], 'canu.sh'),
+        scripts_dir      = dirs_scr,
+        prefix  = join(dirs.OUT, '2_assemblies', '{sample}', 'canu_{idx}'),
+        asm_dir = join(dirs.OUT, '2_assemblies', '{sample}'),
+    shell:
+        """
+        mkdir -p {params.asm_dir}
+        export PATH="{params.scripts_dir}:$PATH"
+        GENOME_SIZE=$(grep '^genome_size:' {input.params_yaml} | awk '{{print $2}}')
+        {params.assembler_script} {input.reads} {params.prefix} {threads} \
+            "$GENOME_SIZE" > {log} 2>&1
+        """
+
+
+# ---------------------------------------------------------------------------
+# Steps 4A–4C: Extract contig coverage from assemblies
+# ---------------------------------------------------------------------------
+
+rule extract_canu_coverage:
+    '''Step 4A: Map reads back to Canu assembly; compute mean per-contig coverage.'''
+    wildcard_constraints:
+        assembler = 'canu',
+    input:
+        fasta = join(dirs.OUT, '2_assemblies', '{sample}', 'canu_{idx}.fasta'),
+        reads = join(dirs.OUT, '1_subsamples', '{sample}', 'sample_{idx}.fastq'),
+    output:
+        csv = join(dirs.OUT, '2_assemblies', '{sample}', 'assessment', 'canu_{idx}.final.csv'),
+    log:
+        join(dirs.LOG, 'assemblies', '{sample}.canu_{idx}.coverage.out'),
+    threads:
+        config['canu_coverage_threads'],
+    resources:
+        mem_mb = config['canu_coverage_mem_mb'],
+    conda:
+        'lr_assemblers',
+    params:
+        cov_script = join(dirs_scr, 'canu_ctg_coverage.sh'),
+        out_dir    = join(dirs.OUT, '2_assemblies', '{sample}', 'assessment'),
+        min_cov    = config['min_ctg_cov'],
+        max_cov    = config['max_base_cov'],
+    shell:
+        """
+        mkdir -p {params.out_dir}
+        {params.cov_script} \
+            {input.fasta} {input.reads} {params.out_dir} \
+            {params.min_cov} {params.max_cov} 0 \
+            {threads} > {log} 2>&1
+        """
+
+
+rule extract_flye_coverage:
+    '''Step 4B: Parse coverage from Flye GFA segment tags (dp:i: format).'''
+    wildcard_constraints:
+        assembler = 'flye',
+    input:
+        gfa = join(dirs.OUT, '2_assemblies', '{sample}', 'flye_{idx}.gfa'),
+    output:
+        csv = join(dirs.OUT, '2_assemblies', '{sample}', 'assessment', 'flye_{idx}.final.csv'),
+    params:
+        out_dir = join(dirs.OUT, '2_assemblies', '{sample}', 'assessment'),
+        min_cov = config['min_ctg_cov'],
+        max_cov = config['max_base_cov'],
+    shell:
+        """
+        mkdir -p {params.out_dir}
+        awk -v min_cov={params.min_cov} -v max_cov={params.max_cov} '
+            /^S/ {{
+                split($NF, dp, ":");
+                if (dp[2] == "i") {{
+                    ctg_cov  = dp[3];
+                    ctg_size = length($3);
+                    if (ctg_cov > min_cov && ctg_cov < max_cov)
+                        print $2 "," ctg_cov "," ctg_size;
+                }}
+            }}' {input.gfa} | sort -k3 -r -n -t, > {output.csv}
+        """
+
+
+rule extract_miniasm_raven_coverage:
+    '''Step 4C: Parse coverage from miniasm/Raven GFA segment tags (dp:f: format).'''
+    wildcard_constraints:
+        assembler = 'miniasm|raven',
+    input:
+        gfa = join(dirs.OUT, '2_assemblies', '{sample}', '{assembler}_{idx}.gfa'),
+    output:
+        csv = join(dirs.OUT, '2_assemblies', '{sample}', 'assessment', '{assembler}_{idx}.final.csv'),
+    params:
+        out_dir = join(dirs.OUT, '2_assemblies', '{sample}', 'assessment'),
+        min_cov = config['min_ctg_cov'],
+        max_cov = config['max_base_cov'],
+    shell:
+        """
+        mkdir -p {params.out_dir}
+        awk -v min_cov={params.min_cov} -v max_cov={params.max_cov} '
+            /^S/ {{
+                split($NF, dp, ":");
+                if (dp[2] == "f" && (substr($2,1,1) == "U" || substr($2,1,1) == "u")) {{
+                    ctg_cov  = dp[3];
+                    ctg_size = length($3);
+                    if (ctg_cov > min_cov && ctg_cov < max_cov)
+                        print $2 "," ctg_cov "," ctg_size;
+                }}
+            }}' {input.gfa} | sort -k3 -r -n -t, > {output.csv}
+        """
+
+
+# ---------------------------------------------------------------------------
+# Step 4D: Filter coverage CSV to large contigs only
+# ---------------------------------------------------------------------------
+
+rule filter_large_ctgs:
+    '''Step 4D: Retain only contigs ≥ min_ctg_size bp from the per-assembler coverage CSV.'''
+    input:
+        csv = join(dirs.OUT, '2_assemblies', '{sample}', 'assessment', '{assembler}_{idx}.final.csv'),
+    output:
+        csv = join(dirs.OUT, '2_assemblies', '{sample}', 'assessment', '{assembler}_{idx}.large_ctgs.csv'),
+    params:
+        min_size = config['min_ctg_size'],
+    shell:
+        """
+        awk -F',' -v min_size={params.min_size} '$3 > min_size' {input.csv} > {output.csv}
+        """
+
+
+# ---------------------------------------------------------------------------
+# Step 4E: Summarise all large-contig lists into one CSV per sample
+# ---------------------------------------------------------------------------
+
+rule summarize_coverage:
+    '''Step 4E: Aggregate per-assembler/subsample large-contig statistics.'''
+    input:
+        get_large_ctg_csvs,
+    output:
+        csv = join(dirs.OUT, '2_assemblies', '{sample}', 'assessment', 'overall.summary.csv'),
+    shell:
+        """
+        echo "asm_idx,tot_num_ctgs,tot_num_bases,avg_ctg_cov,std_ctg_cov,avg_ctg_size,std_ctg_size" \
+            > {output.csv}
+        for F_IN in {input}; do
+            base_name="$(basename ${{F_IN}} .large_ctgs.csv)"
+            awk -v base="$base_name" -F',' '
+            BEGIN {{
+                total_contigs = 0; total_size = 0;
+                sum_cov = 0; sum_size = 0;
+                sum_sq_cov = 0; sum_sq_size = 0;
+            }}
+            {{
+                cov  = $2 + 0;
+                size = $3 + 0;
+                total_contigs++;
+                total_size    += size;
+                sum_cov       += cov;
+                sum_size      += size;
+                sum_sq_cov    += cov  * cov;
+                sum_sq_size   += size * size;
+            }}
+            END {{
+                if (total_contigs > 0) {{
+                    avg_cov  = sum_cov  / total_contigs;
+                    avg_size = sum_size / total_contigs;
+                    std_cov  = sqrt((sum_sq_cov  / total_contigs) - (avg_cov  * avg_cov));
+                    std_size = sqrt((sum_sq_size / total_contigs) - (avg_size * avg_size));
+                    print base "," total_contigs "," total_size "," \
+                          avg_cov "," std_cov "," avg_size "," std_size;
+                }}
+            }}' "$F_IN" >> {output.csv}
+        done
+        """
+
+
+# ---------------------------------------------------------------------------
+# Steps 5A–5B: Subset each assembly to its large contigs
+# ---------------------------------------------------------------------------
+
+rule subset_assembly:
+    '''Step 5A: Subset canu / miniasm / raven assembly FASTAs to large contigs.'''
+    wildcard_constraints:
+        assembler = 'canu|miniasm|raven',
+    input:
+        csv   = join(dirs.OUT, '2_assemblies', '{sample}', 'assessment', '{assembler}_{idx}.large_ctgs.csv'),
+        fasta = join(dirs.OUT, '2_assemblies', '{sample}', '{assembler}_{idx}.fasta'),
+    output:
+        fasta = join(dirs.OUT, '2_assemblies', '{sample}', 'filtered', '{assembler}_{idx}.fasta'),
+    params:
+        filt_dir = join(dirs.OUT, '2_assemblies', '{sample}', 'filtered'),
+    shell:
+        """
+        mkdir -p {params.filt_dir}
+        awk -F',' 'NR==FNR {{names[$1]; next}} \
+                   /^>/ {{ctg = substr($1, 2); split(ctg, a, " "); keep = (a[1] in names)}} \
+                   keep {{print $0}}' \
+            {input.csv} {input.fasta} > {output.fasta}
+        """
+
+
+rule subset_flye_assembly:
+    '''Step 5B: Subset Flye assembly FASTA to large contigs (edge→contig name mapping).'''
+    wildcard_constraints:
+        assembler = 'flye',
+    input:
+        csv   = join(dirs.OUT, '2_assemblies', '{sample}', 'assessment', 'flye_{idx}.large_ctgs.csv'),
+        fasta = join(dirs.OUT, '2_assemblies', '{sample}', 'flye_{idx}.fasta'),
+    output:
+        fasta = join(dirs.OUT, '2_assemblies', '{sample}', 'filtered', 'flye_{idx}.fasta'),
+    params:
+        filt_dir = join(dirs.OUT, '2_assemblies', '{sample}', 'filtered'),
+        tmp_csv  = join(dirs.OUT, '2_assemblies', '{sample}', 'assessment', 'flye_{idx}.contig_names.tmp.csv'),
+    shell:
+        """
+        mkdir -p {params.filt_dir}
+        sed 's|edge|contig|g' {input.csv} > {params.tmp_csv}
+        awk -F',' 'NR==FNR {{names[$1]; next}} \
+                   /^>/ {{ctg = substr($1, 2); split(ctg, a, " "); keep = (a[1] in names)}} \
+                   keep {{print $0}}' \
+            {params.tmp_csv} {input.fasta} > {output.fasta}
+        rm -f {params.tmp_csv}
+        """
+
+
+# ---------------------------------------------------------------------------
+# Step 4F: Score all filtered assemblies; select the best single-assembler result
+# ---------------------------------------------------------------------------
+
+rule select_best_assembly:
+    '''Step 4F: Compute composite scores and copy the highest-scoring filtered assembly.'''
+    input:
+        summary     = join(dirs.OUT, '2_assemblies', '{sample}', 'assessment', 'overall.summary.csv'),
+        params_yaml = join(dirs.TMP, '{sample}_subsample_params.yaml'),
+        fastas      = get_filtered_assembly_fastas,
+    output:
+        fasta      = join(dirs.OUT, '2_assemblies', '{sample}', 'best_assembly.fasta'),
+        scores_csv = join(dirs.OUT, '2_assemblies', '{sample}', 'assessment', 'assembly_scores.csv'),
+    run:
+        import math, shutil
+        import pandas as pd
+        import yaml
+
+        with open(str(input.params_yaml)) as fh:
+            genome_size = yaml.safe_load(fh)['genome_size']
+
+        df = pd.read_csv(str(input.summary))
+
+        if df.empty:
+            raise ValueError(
+                f"Sample '{wildcards.sample}': no assemblies produced large contigs; "
+                "cannot select best assembly."
+            )
+
+        def _s_size(tot_bases):
+            ratio = tot_bases / genome_size
+            if ratio < 0.75 or ratio > 1.20:
+                return 0.0
+            return (ratio - 0.75) / 0.25 if ratio <= 1.0 else (1.20 - ratio) / 0.20
+
+        scores = []
+        for _, row in df.iterrows():
+            n    = row['tot_num_ctgs']
+            b    = row['tot_num_bases']
+            avgc = row['avg_ctg_cov']
+            stdc = row['std_ctg_cov']
+            avgs = row['avg_ctg_size']
+
+            ss   = _s_size(b)
+            sc   = 1.0 / n        if n    > 0 else 0.0
+            cv   = stdc / avgc    if avgc > 0 else float('inf')
+            scov = 1.0 / (1.0 + cv)
+            savg = min(avgs / genome_size, 1.0)
+
+            composite = (
+                (ss * sc * scov * savg) ** 0.25
+                if all(v > 0 for v in (ss, sc, scov, savg))
+                else 0.0
+            )
+            scores.append({
+                'S_size': ss, 'S_ctgs': sc, 'S_cov': scov,
+                'S_avg': savg, 'composite_score': composite,
+            })
+
+        score_df = pd.concat([df, pd.DataFrame(scores, index=df.index)], axis=1)
+        score_df.to_csv(str(output.scores_csv), index=False)
+
+        best = score_df.loc[score_df['composite_score'].idxmax()]
+        # Fall back to fewest contigs if every assembly fails the size gate
+        if best['composite_score'] == 0.0:
+            best = score_df.loc[score_df['tot_num_ctgs'].idxmin()]
+
+        best_fasta = join(
+            dirs.OUT, '2_assemblies', wildcards.sample,
+            'filtered', best['asm_idx'] + '.fasta',
+        )
+        shutil.copy(best_fasta, str(output.fasta))
+
+
+# ---------------------------------------------------------------------------
+# Step 6: Compress filtered assemblies into an Autocycler graph
+# ---------------------------------------------------------------------------
+
+rule autocycler_compress:
+    '''Step 6: Run autocycler compress to build the unitig graph from all filtered assemblies.'''
+    input:
+        fastas  = get_filtered_assembly_fastas,
+        summary = join(dirs.OUT, '2_assemblies', '{sample}', 'assessment', 'overall.summary.csv'),
+    output:
+        gfa = join(dirs.OUT, '3_autocycler', '{sample}', 'input_assemblies.gfa'),
+    log:
+        join(dirs.LOG, 'autocycler', '{sample}.compress.out'),
+    threads:
+        config['autocycler_threads'],
+    resources:
+        mem_mb = config['autocycler_mem_mb'],
+    conda:
+        'autocycler',
+    params:
+        filt_dir      = join(dirs.OUT, '2_assemblies', '{sample}', 'filtered'),
+        autocycler_dir = join(dirs.OUT, '3_autocycler', '{sample}'),
+    shell:
+        """
+        mkdir -p {params.autocycler_dir}
+        # Remove any zero-byte filtered FASTAs that passed no contigs
+        find {params.filt_dir} -name '*.fasta' -size 0 -delete
+        MAX_CONTIGS=$(awk -F',' \
+            'NR > 1 && $2 != "" && $2+0 > 0 {{if ($2+0 > max) max = $2+0}} \
+             END {{if (max == "") print 500; else print max}}' \
+            {input.summary})
+        autocycler compress \
+            -t {threads} \
+            -i {params.filt_dir} \
+            -a {params.autocycler_dir} \
+            --max_contigs "$MAX_CONTIGS" > {log} 2>&1
+        """
+
+
+# ---------------------------------------------------------------------------
+# Step 7: Cluster the unitig graph by similarity
+# ---------------------------------------------------------------------------
+
+checkpoint autocycler_cluster:
+    '''Step 7: Run autocycler cluster; creates one directory per QC-passing cluster.'''
+    input:
+        gfa         = join(dirs.OUT, '3_autocycler', '{sample}', 'input_assemblies.gfa'),
+        summary     = join(dirs.OUT, '2_assemblies', '{sample}', 'assessment', 'overall.summary.csv'),
+        params_yaml = join(dirs.TMP, '{sample}_subsample_params.yaml'),
+    output:
+        cluster_dir = directory(join(dirs.OUT, '3_autocycler', '{sample}', 'clustering')),
+    log:
+        join(dirs.LOG, 'autocycler', '{sample}.cluster.out'),
+    conda:
+        'autocycler',
+    params:
+        autocycler_dir  = join(dirs.OUT, '3_autocycler', '{sample}'),
+        num_assemblers  = len(ASSEMBLERS),
+    shell:
+        """
+        MAX_CONTIGS=$(awk -F',' \
+            'NR > 1 && $2 != "" && $2+0 > 0 {{if ($2+0 > max) max = $2+0}} \
+             END {{if (max == "") print 500; else print max}}' \
+            {input.summary})
+        NUM_SUBSAMPLES=$(python3 -c \
+            "import yaml; p=yaml.safe_load(open('{input.params_yaml}')); print(p['num_subsamples'])")
+        TOTAL_ASMS=$(( NUM_SUBSAMPLES * {params.num_assemblers} ))
+        MIN_ASMS=$(awk -v n="$TOTAL_ASMS" 'BEGIN {{v=int(n*0.2); print (v>2?v:2)}}')
+        autocycler cluster \
+            -a {params.autocycler_dir} \
+            --max_contigs     "$MAX_CONTIGS" \
+            --min_assemblies  "$MIN_ASMS" > {log} 2>&1
+        """
+
+
+# Helper: after the cluster checkpoint, return the list of 5_final.gfa paths.
+def get_final_cluster_gfas(wildcards):
+    cluster_base = checkpoints.autocycler_cluster.get(
+        sample=wildcards.sample
+    ).output.cluster_dir
+    cids, = glob_wildcards(
+        join(cluster_base, 'qc_pass', 'cluster_{cid}', '1_untrimmed.gfa')
+    )
+    return expand(
+        join(
+            dirs.OUT, '3_autocycler', '{sample}',
+            'clustering', 'qc_pass', 'cluster_{cid}', '5_final.gfa',
+        ),
+        sample=wildcards.sample, cid=cids,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Step 8: Trim and resolve each QC-passing cluster
+# ---------------------------------------------------------------------------
+
+rule autocycler_trim_resolve:
+    '''Step 8: Run autocycler trim then autocycler resolve on each cluster.'''
+    input:
+        join(
+            dirs.OUT, '3_autocycler', '{sample}',
+            'clustering', 'qc_pass', 'cluster_{cid}', '1_untrimmed.gfa',
+        ),
+    output:
+        join(
+            dirs.OUT, '3_autocycler', '{sample}',
+            'clustering', 'qc_pass', 'cluster_{cid}', '5_final.gfa',
+        ),
+    log:
+        join(dirs.LOG, 'autocycler', '{sample}.cluster_{cid}.trim_resolve.out'),
+    conda:
+        'autocycler',
+    params:
+        cluster_dir = join(
+            dirs.OUT, '3_autocycler', '{sample}',
+            'clustering', 'qc_pass', 'cluster_{cid}',
+        ),
+    shell:
+        """
+        autocycler trim    -c {params.cluster_dir}  > {log} 2>&1
+        autocycler resolve -c {params.cluster_dir} >> {log} 2>&1
+        """
+
+
+# ---------------------------------------------------------------------------
+# Step 9A: Combine resolved clusters into a consensus draft assembly
+# ---------------------------------------------------------------------------
+
+rule autocycler_combine:
+    '''Step 9A: Combine all cluster consensus sequences into a single FASTA.'''
+    input:
+        gfas = get_final_cluster_gfas,
+    output:
+        fasta = join(dirs.OUT, '3_autocycler', '{sample}', 'consensus_assembly.fasta'),
+    log:
+        join(dirs.LOG, 'autocycler', '{sample}.combine.out'),
+    conda:
+        'autocycler',
+    params:
+        autocycler_dir = join(dirs.OUT, '3_autocycler', '{sample}'),
+    shell:
+        """
+        autocycler combine \
+            -a {params.autocycler_dir} \
+            -i {input.gfas} > {log} 2>&1
+        """
+
+
+# ---------------------------------------------------------------------------
+# Step 9B: Filter the Autocycler consensus to remove very short contigs
+# ---------------------------------------------------------------------------
+
+rule filter_autocycler_assembly:
+    '''Step 9B: Remove contigs shorter than min_final_ctg_size from the Autocycler consensus.'''
+    input:
+        join(dirs.OUT, '3_autocycler', '{sample}', 'consensus_assembly.fasta'),
+    output:
+        join(dirs.OUT, '3_autocycler', '{sample}', 'assembly.fasta'),
+    params:
+        min_size = config['min_final_ctg_size'],
+    shell:
+        """
+        awk -v min_size={params.min_size} '
+            /^>/ {{
+                if (seq && length(seq) >= min_size) print header"\\n"seq;
+                header=$0; seq=""; next
+            }}
+            {{seq = seq $0}}
+            END {{if (seq && length(seq) >= min_size) print header"\\n"seq}}
+        ' {input} > {output}
+        """
+
+
+# ===========================================================================
+# UNICYCLER PATH
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# Step 2 (bridge): Select the better long-read assembly for Unicycler
+# ---------------------------------------------------------------------------
+# Only runs when mode == 'both' and no long_read_asm is provided in samples.csv.
+# Scores both assemblies with a 3-component composite (S_size, S_ctgs, S_avg);
+# coverage uniformity is omitted because per-contig coverage is not available
+# for the Autocycler consensus.
+
+rule select_long_read_input:
+    '''Step 2 (bridge): Score the Autocycler and best single-assembler assemblies;
+    copy the better one as the long-read backbone for Unicycler.'''
+    input:
+        autocycler  = join(dirs.OUT, '3_autocycler', '{sample}', 'assembly.fasta'),
+        best_single = join(dirs.OUT, '2_assemblies', '{sample}', 'best_assembly.fasta'),
+        params_yaml = join(dirs.TMP, '{sample}_subsample_params.yaml'),
+    output:
+        fasta = join(dirs.TMP, '{sample}_lr_input.fasta'),
+    log:
+        join(dirs.LOG, 'assemblies', '{sample}.lr_input_selection.out'),
+    run:
+        import shutil
+        import yaml
+
+        with open(str(input.params_yaml)) as fh:
+            genome_size = yaml.safe_load(fh)['genome_size']
+
+        def _score(fasta_path):
+            num_ctgs = 0
+            total_len = 0
+            seq_len = 0
+            with open(fasta_path) as fh:
+                for line in fh:
+                    if line.startswith('>'):
+                        total_len += seq_len
+                        seq_len = 0
+                        num_ctgs += 1
+                    else:
+                        seq_len += len(line.strip())
+            total_len += seq_len
+
+            if num_ctgs == 0 or genome_size == 0:
+                return 0.0, {}
+
+            ratio    = total_len / genome_size
+            avg_size = total_len / num_ctgs
+
+            if ratio < 0.75 or ratio > 1.20:
+                s_size = 0.0
+            elif ratio <= 1.0:
+                s_size = (ratio - 0.75) / 0.25
+            else:
+                s_size = (1.20 - ratio) / 0.20
+
+            s_ctgs = 1.0 / num_ctgs
+            s_avg  = min(avg_size / genome_size, 1.0)
+
+            composite = (
+                (s_size * s_ctgs * s_avg) ** (1 / 3)
+                if all(v > 0 for v in (s_size, s_ctgs, s_avg))
+                else 0.0
+            )
+            return composite, {
+                'num_ctgs': num_ctgs, 'total_len': total_len,
+                'S_size': round(s_size, 4), 'S_ctgs': round(s_ctgs, 4),
+                'S_avg': round(s_avg, 4), 'composite': round(composite, 4),
+            }
+
+        ac_score, ac_stats = _score(str(input.autocycler))
+        bs_score, bs_stats = _score(str(input.best_single))
+
+        with open(log[0], 'w') as lf:
+            lf.write('Autocycler assembly:\n')
+            for k, v in ac_stats.items():
+                lf.write(f'  {k}: {v}\n')
+            lf.write('\nBest single-assembler assembly:\n')
+            for k, v in bs_stats.items():
+                lf.write(f'  {k}: {v}\n')
+            chosen_name = 'autocycler' if ac_score >= bs_score else 'best_single'
+            lf.write(f'\nSelected: {chosen_name}\n')
+
+        chosen = str(input.autocycler) if ac_score >= bs_score else str(input.best_single)
+        shutil.copy(chosen, str(output.fasta))
+
+
+# ---------------------------------------------------------------------------
+# Step 3A: Short-read-first hybrid assembly with Unicycler
+# ---------------------------------------------------------------------------
+
+rule unicycler_assembly:
+    '''Step 3A: Run Unicycler hybrid assembly with short + long reads.'''
+    input:
+        fwd      = join(dirs.TMP, '{sample}_1.fastq.gz'),
+        rev      = join(dirs.TMP, '{sample}_2.fastq.gz'),
+        long     = join(dirs.TMP, '{sample}_long_filt.fastq.gz'),
+        # When mode == 'both' and no long_read_asm is supplied, depend on the
+        # rule that picks the better of the Autocycler / best-single assemblies.
+        lr_input = lambda wc: (
+            join(dirs.TMP, wc.sample + '_lr_input.fasta')
+            if config['mode'] == 'both' and not _has_long_read_asm(wc.sample)
+            else []
+        ),
+    output:
+        fasta = join(dirs.OUT, '2_unicycler', '{sample}', 'unicycler_assembly.fasta'),
+    log:
+        join(dirs.LOG, 'unicycler', '{sample}.out'),
+    threads:
+        config['unicycler_threads'],
+    resources:
+        mem_mb = config['unicycler_mem_mb'],
+    conda:
+        'unicycler',
+    params:
+        out_dir = join(dirs.OUT, '2_unicycler', '{sample}'),
+        existing_asm = lambda wc: (
+            # 1. Explicit path from samples.csv takes priority
+            '--existing_long_read_assembly '
+            + str(SAMPLES_DF.loc[wc.sample, 'long_read_asm'])
+            if _has_long_read_asm(wc.sample)
+            # 2. When mode == 'both', use the winner chosen by select_long_read_input
+            else (
+                '--existing_long_read_assembly '
+                + join(dirs.TMP, wc.sample + '_lr_input.fasta')
+                if config['mode'] == 'both'
+                # 3. Unicycler-only mode: no long-read assembly available
+                else ''
+            )
+        ),
+    shell:
+        """
+        mkdir -p {params.out_dir}
+        unicycler \
+            -1 {input.fwd} \
+            -2 {input.rev} \
+            -l {input.long} \
+            {params.existing_asm} \
+            -o {params.out_dir} \
+            -t {threads} > {log} 2>&1
+        mv {params.out_dir}/assembly.fasta {output.fasta}
+        """
+
+
+# ---------------------------------------------------------------------------
+# Step 3B: Filter the Unicycler assembly to remove very short contigs
+# ---------------------------------------------------------------------------
+
+rule filter_unicycler_assembly:
+    '''Step 3B: Remove contigs shorter than min_final_ctg_size from the Unicycler assembly.'''
+    input:
+        join(dirs.OUT, '2_unicycler', '{sample}', 'unicycler_assembly.fasta'),
+    output:
+        join(dirs.OUT, '2_unicycler', '{sample}', 'assembly.fasta'),
+    params:
+        min_size = config['min_final_ctg_size'],
+    shell:
+        """
+        awk -v min_size={params.min_size} '
+            /^>/ {{
+                if (seq && length(seq) >= min_size) print header"\\n"seq;
+                header=$0; seq=""; next
+            }}
+            {{seq = seq $0}}
+            END {{if (seq && length(seq) >= min_size) print header"\\n"seq}}
+        ' {input} > {output}
+        """
+
+
+# ===========================================================================
+# FINAL: QUAST comparison + collate outputs into a standardised samples.csv
+# ===========================================================================
+
+rule quast:
+    '''Compare Autocycler, Unicycler, and best single-assembler outputs with QUAST.'''
+    input:
+        autocycler  = lambda wc: (
+            join(dirs.OUT, '3_autocycler', wc.sample, 'assembly.fasta')
+            if config['mode'] in ('autocycler', 'both') else []
+        ),
+        unicycler   = lambda wc: (
+            join(dirs.OUT, '2_unicycler', wc.sample, 'assembly.fasta')
+            if config['mode'] in ('unicycler', 'both') else []
+        ),
+        best_single = lambda wc: (
+            join(dirs.OUT, '2_assemblies', wc.sample, 'best_assembly.fasta')
+            if config['mode'] in ('autocycler', 'both') else []
+        ),
+    output:
+        tsv  = join(dirs.OUT, 'final_reports', 'quast', '{sample}', 'report.tsv'),
+        html = join(dirs.OUT, 'final_reports', 'quast', '{sample}', 'report.html'),
+    log:
+        join(dirs.LOG, 'quast', '{sample}.out'),
+    threads:
+        config['quast_threads'],
+    resources:
+        mem_mb = config['quast_mem_mb'],
+    conda:
+        'quast',
+    params:
+        out_dir = join(dirs.OUT, 'final_reports', 'quast', '{sample}'),
+        labels  = lambda wc: ','.join(filter(None, [
+            'autocycler'  if config['mode'] in ('autocycler', 'both') else '',
+            'unicycler'   if config['mode'] in ('unicycler',  'both') else '',
+            'best_single' if config['mode'] in ('autocycler', 'both') else '',
+        ])),
+    shell:
+        """
+        quast.py \
+            --threads {threads} \
+            --min-contig 0 \
+            --labels "{params.labels}" \
+            -o {params.out_dir} \
+            {input} > {log} 2>&1
+        """
+
+
+rule make_config:
+    input:
+        workflow_mode,
+    output:
+        csv = join(dirs.OUT, 'final_reports', 'samples.csv'),
+    run:
+        dct = {}
+        for s in SAMPLES:
+            dct[s] = {}
+            if config['mode'] in ('autocycler', 'both'):
+                dct[s]['autocycler_assembly'] = join(
+                    dirs.OUT, '3_autocycler', s, 'assembly.fasta'
+                )
+                dct[s]['best_single_assembly'] = join(
+                    dirs.OUT, '2_assemblies', s, 'best_assembly.fasta'
+                )
+            if config['mode'] in ('unicycler', 'both'):
+                dct[s]['unicycler_assembly'] = join(
+                    dirs.OUT, '2_unicycler', s, 'assembly.fasta'
+                )
+        df = pd.DataFrame.from_dict(dct, orient='index')
+        df.reset_index(inplace=True)
+        df.rename(columns={'index': 'sample_name'}, inplace=True)
+        df.to_csv(str(output.csv), index=False)
